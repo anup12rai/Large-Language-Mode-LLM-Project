@@ -1,15 +1,3 @@
-"""
-MEEK AI core application.
-
-Features:
-- Friendly, joking, short replies. No emojis or decorative symbols.
-- Romanized language support (Nepali, Hindi, etc. typed in English letters).
-- Short-term memory: per session, cleared after 1 hour of inactivity.
-- Permanent memory: saved when the user says "memorize" (any language),
-  stored in SQLite, recalled automatically by the LLM.
-- Model fallback, rate limiting, optional API key, full error handling.
-"""
-
 import asyncio
 import contextlib
 import hmac
@@ -36,12 +24,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from groq import AsyncGroq
 from pydantic import BaseModel, field_validator
-from starlette.exceptions import HTTPException as StarletteHTTPException
-
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
 load_dotenv()
 
 VERSION = "3.0.0"
@@ -92,11 +74,6 @@ ID_PATTERN = r"^[A-Za-z0-9_\-]{1,64}$"
 ID_RE = re.compile(ID_PATTERN)
 
 llm: AsyncGroq | None = None
-
-
-# ==========================================
-# SYSTEM PROMPT
-# ==========================================
 
 SYSTEM_TEMPLATE = """
 You are MEEK, a witty, warm, multilingual AI friend powered by Groq.
@@ -159,18 +136,12 @@ def build_system_prompt(memories: list[tuple[int, str]], script_hint: str) -> st
         "Latin means English or a romanized language, so judge by the words."
     )
 
-    # Memories are replaced last so their text is never re-processed.
     return (
         SYSTEM_TEMPLATE.replace("<<NOW>>", now)
         .replace("<<TZ>>", str(getattr(TZ, "key", "UTC")))
         .replace("<<SCRIPT>>", hint)
         .replace("<<MEMORIES>>", mem_block)
     )
-
-
-# ==========================================
-# SCRIPT DETECTION
-# ==========================================
 
 LANGUAGE_RANGES = {
     "Devanagari": (0x0900, 0x097F),
@@ -211,11 +182,6 @@ def detect_language(message: str) -> str:
         return max(counts, key=counts.get)
     return "Latin"
 
-
-# ==========================================
-# OUTPUT CLEANING (no emojis / symbols)
-# ==========================================
-
 EMOJI_RE = re.compile(
     "["
     "\U0001F000-\U0001FAFF"
@@ -253,10 +219,6 @@ def clean_text(text: str) -> str:
 def looks_sensitive(fact: str) -> bool:
     return bool(SENSITIVE_RE.search(fact))
 
-
-# ==========================================
-# PERMANENT MEMORY (SQLite)
-# ==========================================
 
 class MemoryStore:
     def __init__(self) -> None:
@@ -400,11 +362,6 @@ class MemoryStore:
                 self.conn.rollback()
             return 0
 
-
-# ==========================================
-# SHORT-TERM MEMORY (1 hour, sliding)
-# ==========================================
-
 class SessionStore:
     def __init__(self) -> None:
         self.data: dict[str, dict] = {}
@@ -453,11 +410,6 @@ class SessionStore:
             self.data.pop(sid, None)
         return len(stale)
 
-
-# ==========================================
-# RATE LIMITER
-# ==========================================
-
 class RateLimiter:
     def __init__(self, limit: int, window: int = 60) -> None:
         self.limit = limit
@@ -488,10 +440,6 @@ store = MemoryStore()
 sessions = SessionStore()
 limiter = RateLimiter(RATE_LIMIT_PER_MIN)
 
-
-# ==========================================
-# LLM LAYER
-# ==========================================
 
 class LLMError(Exception):
     def __init__(self, status: int, message: str) -> None:
@@ -617,18 +565,13 @@ def parse_model_output(raw: str) -> ParsedReply:
         except (json.JSONDecodeError, ValueError):
             pass
 
-        # Broken JSON: rescue the reply field if possible.
+        
         match = re.search(r'"reply"\s*:\s*"((?:[^"\\]|\\.)*)"', text, re.DOTALL)
         if match:
             with contextlib.suppress(json.JSONDecodeError):
                 return ParsedReply(json.loads(f'"{match.group(1)}"'))
 
     return ParsedReply(text)
-
-
-# ==========================================
-# SECURITY / VALIDATION
-# ==========================================
 
 async def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
     if not APP_API_KEY:
@@ -675,10 +618,6 @@ class ChatRequest(BaseModel):
         return value
 
 
-# ==========================================
-# LIFESPAN
-# ==========================================
-
 async def janitor() -> None:
     while True:
         await asyncio.sleep(60)
@@ -717,9 +656,6 @@ async def lifespan(_: FastAPI):
         store.close()
 
 
-# ==========================================
-# APPLICATION
-# ==========================================
 
 app = FastAPI(
     title="MEEK AI",
@@ -772,10 +708,6 @@ async def unhandled_error_handler(_: Request, exc: Exception):
     logger.exception("Unhandled error: %s", exc)
     return error_json(500, "Something went wrong on my side. Please try again.")
 
-
-# ==========================================
-# ROUTES
-# ==========================================
 
 @app.get("/")
 async def home():
@@ -830,7 +762,7 @@ async def chat(body: ChatRequest, request: Request):
     parsed = parse_model_output(raw)
     reply = clean_text(parsed.reply) or "Hmm, my brain buffered for a second. Say that again?"
 
-    # ---- Long-term memory actions decided by the LLM ----
+    
     saved: list[str] = []
     forgotten = 0
 
