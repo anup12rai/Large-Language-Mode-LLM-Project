@@ -1135,6 +1135,7 @@ async def device_config(ssid: str = "", ip: str = "", rssi: int = 0):
         "tz_offset_min": cfg["tz_offset_min"],
         "alarms": cfg["alarms"],
         "test_seq": cfg["test_seq"],
+        "led": led.on,
     }
 
 

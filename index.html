@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MEEK control panel</title>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e8edf0;--surface:#fff;--ink:#16222b;--mute:#5b6a74;--line:#c9d3d9;--accent:#0e7c86;--accent-ink:#fff;--glow:#f5a300;--bad:#b3261e;--field:#f6f8f9}
+@media (prefers-color-scheme:dark){:root{--bg:#121a20;--surface:#1a252d;--ink:#e6edf1;--mute:#93a3ad;--line:#2d3b45;--accent:#3fb6c1;--accent-ink:#06262a;--glow:#ffc233;--bad:#ff8a80;--field:#14202a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif}
+main{max-width:820px;margin:0 auto;padding:28px 18px 60px}
+h1{font-size:1.9rem;font-weight:800;margin:0 0 4px}
+h2{font-size:1.05rem;margin:0 0 4px}
+p{margin:0}.mute{color:var(--mute);font-size:.9rem}
+header{display:flex;gap:16px;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;margin-bottom:22px}
+.chips{display:flex;gap:8px;flex-wrap:wrap}
+.chip{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:4px 12px;font-size:.85rem;display:flex;gap:8px;align-items:center}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--line)}.on .dot{background:#2e9e5b}
+section{display:grid;grid-template-columns:200px 1fr;gap:18px;padding:22px 0;border-top:1px solid var(--line)}
+@media (max-width:640px){section{grid-template-columns:1fr;gap:10px}}
+label{display:block;font-weight:600;font-size:.9rem;margin:12px 0 4px}label:first-child{margin-top:0}
+input{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:inherit}
+input[type=checkbox]{width:auto}
+input:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1 1 140px}
+button{font:inherit;font-weight:600;border-radius:8px;padding:10px 16px;border:1px solid var(--line);background:var(--surface);color:var(--ink);cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+button.link{border:0;background:none;color:var(--bad);padding:4px 8px}
+.actions{margin-top:14px;display:flex;gap:10px;flex-wrap:wrap}
+#lamp{width:120px;height:120px;border-radius:50%;border:2px solid var(--line);background:var(--field);cursor:pointer;padding:0;font-size:1rem;transition:background .2s,box-shadow .2s,border-color .2s}
+#lamp.lit{background:var(--glow);border-color:var(--glow);color:#3a2800;box-shadow:0 0 0 8px color-mix(in srgb,var(--glow) 25%,transparent),0 0 44px 10px color-mix(in srgb,var(--glow) 55%,transparent)}
+.lampbox{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+ul{list-style:none;margin:0 0 14px;padding:0}
+li{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.check{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:400}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw}
+#toast.show{opacity:1}#toast.err{background:var(--bad);color:#fff}
+#login{max-width:380px;margin:12vh auto 0}
+.hide{display:none!important}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <div id="login">
+    <h1>MEEK control panel</h1>
+    <p class="mute" style="margin-bottom:16px">Enter the admin key you set on Render (ADMIN_KEY).</p>
+    <label for="adminKey">Admin key</label>
+    <input id="adminKey" type="password" autocomplete="current-password">
+    <div class="actions"><button class="primary" id="unlock">Unlock panel</button></div>
+  </div>
+
+  <div id="app" class="hide">
+    <header>
+      <div><h1>MEEK control panel</h1><p class="mute" id="srvTime"></p></div>
+      <div class="chips">
+        <div class="chip" id="chipBoard"><span class="dot"></span><span id="txtBoard">Voice board</span></div>
+      </div>
+    </header>
+
+    <section>
+      <div><h2>LED</h2><p class="mute">Also works by voice: say "turn on the LED".</p></div>
+      <div class="lampbox">
+        <button id="lamp" aria-pressed="false">Off</button>
+        <p class="mute" id="ledNote">Tap the lamp to switch the LED.</p>
+      </div>
+    </section>
+
+    <section>
+      <div><h2>WiFi</h2><p class="mute">For the voice board. It tries the new network and goes back to the old one if it cannot connect.</p></div>
+      <div>
+        <label for="ssid">WiFi name</label><input id="ssid" autocomplete="off">
+        <label for="pass">WiFi password</label><input id="pass" type="password" autocomplete="new-password">
+        <div class="actions"><button class="primary" id="saveWifi">Save WiFi</button></div>
+      </div>
+    </section>
+
+    <section>
+      <div><h2>API keys</h2><p class="mute">Leave a field empty to keep the current key.</p></div>
+      <div>
+        <label for="sttKey">Speech-to-text key (voice board)</label><input id="sttKey" type="password" autocomplete="off">
+        <label for="llmKey">Chat key (this server)</label><input id="llmKey" type="password" autocomplete="off">
+        <div class="actions"><button class="primary" id="saveKeys">Save keys</button></div>
+      </div>
+    </section>
+
+    <section>
+      <div><h2>Happy birthday beep</h2><p class="mute">The buzzer plays the song at the date and time you set.</p></div>
+      <div>
+        <ul id="alarmList"></ul>
+        <div class="row">
+          <div><label for="aLabel">Name (optional)</label><input id="aLabel" maxlength="40"></div>
+          <div><label for="aDate">Date</label><input id="aDate" type="date"></div>
+          <div><label for="aTime">Time</label><input id="aTime" type="time" value="09:00"></div>
+        </div>
+        <label class="check"><input id="aYearly" type="checkbox" checked> Repeat every year</label>
+        <label for="tz">Time zone (minutes from UTC; Nepal 345, India 330)</label><input id="tz" type="number" step="15">
+        <div class="actions">
+          <button id="addAlarm">Add to list</button>
+          <button class="primary" id="saveAlarms">Save schedule</button>
+          <button id="testBeep">Play now</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let key = sessionStorage.getItem('meekKey') || '', alarms = [], filled = false, timer = null;
+
+function toast(msg, bad) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' err' : '');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', 3500);
+}
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: {'content-type': 'application/json', 'x-admin-key': key},
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Error ' + r.status);
+  return j;
+}
+const ago = s => s == null ? 'never seen' : s < 60 ? 'seen ' + s + 's ago' : 'seen ' + Math.round(s / 60) + ' min ago';
+
+function renderAlarms() {
+  const ul = $('#alarmList'); ul.textContent = '';
+  if (!alarms.length) { const li = document.createElement('li'); li.className = 'mute'; li.textContent = 'No birthday alarms yet. Add one below.'; ul.append(li); return; }
+  alarms.forEach((a, i) => {
+    const li = document.createElement('li'), s = document.createElement('span'), b = document.createElement('button');
+    s.textContent = (a.label || 'Birthday') + ': ' + a.date + ' at ' + a.time + (a.yearly ? ', every year' : ', once');
+    b.className = 'link'; b.textContent = 'Remove';
+    b.onclick = () => { alarms.splice(i, 1); renderAlarms(); };
+    li.append(s, b); ul.append(li);
+  });
+}
+function render(s, first) {
+  $('#srvTime').textContent = 'Server time ' + s.server_time;
+  const b = s.board, l = s.led;
+  $('#chipBoard').className = 'chip' + (b.online ? ' on' : '');
+  $('#txtBoard').textContent = 'Voice board ' + (b.online ? 'online' + (b.ssid ? ' on ' + b.ssid : '') : ago(b.seen_ago));
+  const lamp = $('#lamp'); lamp.className = l.on ? 'lit' : ''; lamp.textContent = l.on ? 'On' : 'Off'; lamp.setAttribute('aria-pressed', l.on);
+  $('#ledNote').textContent = 'Tap the lamp. The voice board then switches the LED through its hotspot, within about 15 seconds.';
+  if (first) {
+    $('#ssid').value = s.wifi_ssid; $('#tz').value = s.tz_offset_min; alarms = s.alarms.slice(); renderAlarms();
+    $('#pass').placeholder = s.wifi_pass_set ? 'Saved. Type to change.' : '';
+    $('#sttKey').placeholder = s.stt_key_hint || 'Not set';
+    $('#llmKey').placeholder = s.llm_key_hint || 'Not set';
+    if (!s.device_sync_enabled) toast('Set APP_API_KEY on Render so the voice board can receive these settings.', true);
+  }
+}
+async function refresh(first) {
+  try { render(await api('/admin/state'), first); }
+  catch (e) { if (first) { logout(); toast(e.message, true); } }
+}
+function logout() { sessionStorage.removeItem('meekKey'); clearInterval(timer); $('#app').classList.add('hide'); $('#login').classList.remove('hide'); }
+function start() { $('#login').classList.add('hide'); $('#app').classList.remove('hide'); refresh(true); clearInterval(timer); timer = setInterval(() => refresh(false), 5000); }
+
+async function save(body, ok) {
+  try { const r = await api('/admin/config', body); toast(r.saved_to_disk === false ? 'Applied, but could not be saved to disk.' : (ok || r.message), r.saved_to_disk === false); }
+  catch (e) { toast(e.message, true); }
+}
+$('#unlock').onclick = async () => {
+  key = $('#adminKey').value.trim(); if (!key) return;
+  try { await api('/admin/state'); sessionStorage.setItem('meekKey', key); start(); }
+  catch (e) { toast(e.message, true); }
+};
+$('#adminKey').onkeydown = e => { if (e.key === 'Enter') $('#unlock').click(); };
+$('#lamp').onclick = async () => {
+  try { const r = await api('/admin/led', {on: $('#lamp').getAttribute('aria-pressed') !== 'true'}); render(await api('/admin/state'), false); }
+  catch (e) { toast(e.message, true); }
+};
+$('#saveWifi').onclick = async () => {
+  const body = {wifi_ssid: $('#ssid').value, wifi_pass: $('#pass').value};
+  await save(body, 'WiFi saved. The voice board switches within about 10 seconds.'); $('#pass').value = '';
+};
+$('#saveKeys').onclick = async () => {
+  await save({stt_key: $('#sttKey').value, llm_key: $('#llmKey').value}, 'Keys saved.');
+  $('#sttKey').value = $('#llmKey').value = ''; refresh(true);
+};
+$('#addAlarm').onclick = () => {
+  const date = $('#aDate').value, time = $('#aTime').value;
+  if (!date || !time) return toast('Pick a date and a time first.', true);
+  alarms.push({label: $('#aLabel').value.trim(), date, time, yearly: $('#aYearly').checked});
+  $('#aLabel').value = ''; renderAlarms(); toast('Added. Press Save schedule to send it to the board.');
+};
+$('#saveAlarms').onclick = () => save({alarms, tz_offset_min: parseInt($('#tz').value, 10) || 0}, 'Schedule saved.');
+$('#testBeep').onclick = async () => { try { toast((await api('/admin/test-beep', {})).message); } catch (e) { toast(e.message, true); } };
+
+if (key) start();
+</script>
+</body>
+</html>
