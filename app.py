@@ -1,3 +1,12 @@
+"""MEEK AI server (v5).
+
+- /chat            chat with memory, LED and birthday actions (Groq)
+- /device/*        used by the ESP32-S3 voice board (settings sync, key status reports)
+- /admin/*, /ui    the control panel (WiFi, API keys, LED, birthday alarms)
+
+Run:  uvicorn main:app --host 0.0.0.0 --port 8000
+"""
+
 import asyncio
 import contextlib
 import hmac
@@ -13,6 +22,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import groq
@@ -26,9 +36,17 @@ from groq import AsyncGroq
 from pydantic import BaseModel, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except ImportError:  # the server still works, secrets are then stored as plain text
+    Fernet = None  # type: ignore[assignment]
+
+    class InvalidToken(Exception):  # type: ignore[no-redef]
+        pass
+
 load_dotenv()
 
-VERSION = "4.1.0"
+VERSION = "5.0.0"
 START_TIME = time.time()
 
 
@@ -39,11 +57,13 @@ def env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
-GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()       # fallback chat key
+STT_API_KEY_ENV = (os.getenv("STT_API_KEY") or "").strip()     # fallback speech-to-text key
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
 GROQ_FALLBACK_MODEL = (os.getenv("GROQ_FALLBACK_MODEL") or "").strip()
-APP_API_KEY = (os.getenv("APP_API_KEY") or "").strip()      # used by the boards
-ADMIN_KEY = (os.getenv("ADMIN_KEY") or "").strip()          # used by the web panel
+APP_API_KEY = (os.getenv("APP_API_KEY") or "").strip()         # used by the boards
+ADMIN_KEY = (os.getenv("ADMIN_KEY") or "").strip()             # used by the web panel
+FERNET_KEY = (os.getenv("FERNET_KEY") or "").strip()           # encrypts secrets in the database
 
 ALLOWED_ORIGINS = [
     o.strip() for o in (os.getenv("ALLOWED_ORIGINS") or "*").split(",") if o.strip()
@@ -79,6 +99,54 @@ ID_RE = re.compile(ID_PATTERN)
 
 llm: AsyncGroq | None = None
 
+
+def ago(t: float) -> int | None:
+    return int(time.time() - t) if t else None
+
+
+# ---------------------------------------------------------------------------
+# Encryption of secrets (WiFi password and API keys) inside the database
+# ---------------------------------------------------------------------------
+
+class Vault:
+    PREFIX = "enc:"
+
+    def __init__(self, key: str) -> None:
+        self.fernet = None
+        if not key:
+            return
+        if Fernet is None:
+            logger.error("FERNET_KEY is set but the 'cryptography' package is missing.")
+            return
+        try:
+            self.fernet = Fernet(key.encode())
+        except Exception:  # noqa: BLE001
+            logger.error("FERNET_KEY is not a valid Fernet key. Secrets are NOT encrypted.")
+
+    @property
+    def enabled(self) -> bool:
+        return self.fernet is not None
+
+    def seal(self, text: str) -> str:
+        if not text or self.fernet is None:
+            return text
+        return self.PREFIX + self.fernet.encrypt(text.encode("utf-8")).decode("ascii")
+
+    def open(self, text: str) -> str:
+        if not text.startswith(self.PREFIX):
+            return text  # plain text (saved before encryption was turned on)
+        if self.fernet is None:
+            logger.error("A saved secret is encrypted but FERNET_KEY is missing. Ignoring it.")
+            return ""
+        try:
+            return self.fernet.decrypt(text[len(self.PREFIX):].encode("ascii")).decode("utf-8")
+        except (InvalidToken, ValueError):
+            logger.error("A saved secret could not be decrypted (FERNET_KEY changed?). Ignoring it.")
+            return ""
+
+
+vault = Vault(FERNET_KEY)
+
 # ---------------------------------------------------------------------------
 # Settings edited from the web panel (saved in the same SQLite file as memories)
 # ---------------------------------------------------------------------------
@@ -86,6 +154,7 @@ llm: AsyncGroq | None = None
 DEFAULT_CFG = {
     "wifi_ssid": "",
     "wifi_pass": "",
+    "wifi_version": 0,    # changes every time WiFi is saved, so the board retries a failed network
     "stt_key": "",        # Groq key used by the voice board for speech-to-text
     "llm_key": "",        # Groq key used by this server for chat (overrides GROQ_API_KEY)
     "tz_offset_min": 345,  # Nepal = UTC+5:45
@@ -93,8 +162,31 @@ DEFAULT_CFG = {
     "test_seq": 0,
     "version": 0,
 }
+SECRET_KEYS = ("wifi_pass", "stt_key", "llm_key")
 cfg: dict = dict(DEFAULT_CFG)
 board_info: dict = {"last_seen": 0.0, "ssid": "", "ip": "", "rssi": 0, "wifi_err": ""}
+
+
+class KeyState:
+    """Remembers whether an API key works. status: unknown | ok | limit | invalid | missing"""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.status = "unknown"
+        self.detail = ""
+        self.since = 0.0
+
+    def set(self, status: str, detail: str = "") -> None:
+        if status != self.status:
+            logger.info("%s key status: %s -> %s", self.name, self.status, status)
+        self.status, self.detail, self.since = status, detail, time.time()
+
+    def public(self) -> dict:
+        return {"status": self.status, "detail": self.detail, "seen_ago": ago(self.since)}
+
+
+llm_state = KeyState("chat")
+stt_state = KeyState("speech")
 
 SYSTEM_TEMPLATE = """
 You are MEEK, a witty, warm, multilingual AI friend powered by Groq.
@@ -546,15 +638,41 @@ led = LedState()
 _background: set[asyncio.Task] = set()
 
 
+# ---------------------------------------------------------------------------
+# Config persistence
+# ---------------------------------------------------------------------------
+
 def load_config() -> None:
     for key, raw in store.load_settings().items():
-        if key in cfg:
-            with contextlib.suppress(ValueError):
-                cfg[key] = json.loads(raw)
+        if key not in cfg:
+            continue
+        with contextlib.suppress(ValueError):
+            value = json.loads(raw)
+            if key in SECRET_KEYS and isinstance(value, str):
+                value = vault.open(value)
+            cfg[key] = value
+
+
+def settings_payload(keys) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key in keys:
+        value = cfg[key]
+        if key in SECRET_KEYS and isinstance(value, str):
+            value = vault.seal(value)
+        out[key] = json.dumps(value)
+    return out
+
+
+def effective_llm_key() -> str:
+    return (cfg.get("llm_key") or GROQ_API_KEY or "").strip()
+
+
+def effective_stt_key() -> str:
+    return (cfg.get("stt_key") or STT_API_KEY_ENV or GROQ_API_KEY or "").strip()
 
 
 def build_llm() -> AsyncGroq | None:
-    key = (cfg.get("llm_key") or GROQ_API_KEY or "").strip()
+    key = effective_llm_key()
     if not key:
         return None
     return AsyncGroq(api_key=key, timeout=30.0, max_retries=1)
@@ -566,11 +684,47 @@ async def _close_later(client: AsyncGroq) -> None:
         await client.close()
 
 
+def swap_llm() -> None:
+    """Rebuilds the chat client from the current key. The next /chat uses it at once."""
+    global llm
+    old, llm = llm, build_llm()
+    if old is not None:
+        task = asyncio.create_task(_close_later(old))
+        _background.add(task)
+        task.add_done_callback(_background.discard)
+
+
+# ---------------------------------------------------------------------------
+# Groq errors, key limits and key checks
+# ---------------------------------------------------------------------------
+
+LIMIT_MARKERS = (
+    "per day", "per hour", "(tpd)", "(rpd)", "(asd)", "(ash)",
+    "daily", "quota", "billing",
+)
+
+
+def rate_limit_kind(exc: Exception) -> str:
+    """'daily' when the key ran out of its day/hour allowance, 'minute' for a short burst limit."""
+    text = str(exc).lower()
+    body = getattr(exc, "body", None)
+    if body is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            text += " " + json.dumps(body).lower()
+    return "daily" if any(marker in text for marker in LIMIT_MARKERS) else "minute"
+
+
+LIMIT_MESSAGE = "The chat API key limit is finished. Open the control panel and enter a new key."
+INVALID_MESSAGE = "The chat API key is not valid. Open the control panel and enter a new key."
+MISSING_MESSAGE = "No chat API key is set. Open the control panel and enter one."
+
+
 class LLMError(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, code: str = "error") -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code
 
 
 def param_variants(model: str) -> list[dict]:
@@ -583,27 +737,30 @@ def param_variants(model: str) -> list[dict]:
 
 def llm_error_from(exc: Exception) -> LLMError:
     if isinstance(exc, (groq.AuthenticationError, groq.PermissionDeniedError)):
-        logger.error("Groq rejected the API key or permissions.")
-        return LLMError(500, "MEEK is not configured correctly. Please contact the owner.")
+        logger.error("Groq rejected the chat API key or its permissions.")
+        llm_state.set("invalid", "Groq rejected this key.")
+        return LLMError(503, INVALID_MESSAGE, "api_invalid")
     if isinstance(exc, groq.RateLimitError):
-        return LLMError(429, "MEEK is a bit busy right now. Try again in a few seconds.")
+        return LLMError(429, "MEEK is a bit busy right now. Try again in a few seconds.", "busy")
     if isinstance(exc, groq.APITimeoutError):
-        return LLMError(504, "MEEK took too long to think. Please try again.")
+        return LLMError(504, "MEEK took too long to think. Please try again.", "timeout")
     if isinstance(exc, groq.APIConnectionError):
-        return LLMError(503, "MEEK cannot reach its brain right now. Please try again.")
-    return LLMError(502, "MEEK could not get an answer. Please try again.")
+        return LLMError(503, "MEEK cannot reach its brain right now. Please try again.", "unreachable")
+    return LLMError(502, "MEEK could not get an answer. Please try again.", "upstream")
 
 
 async def call_llm(messages: list[dict]) -> str:
     client = llm
     if client is None:
-        raise LLMError(503, "MEEK is not configured yet. The API key is missing.")
+        llm_state.set("missing", "No chat key is set.")
+        raise LLMError(503, MISSING_MESSAGE, "api_missing")
 
     models = [GROQ_MODEL]
     if GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
         models.append(GROQ_FALLBACK_MODEL)
 
     last_exc: Exception | None = None
+    rate_outcomes: dict[str, str] = {}   # model -> "daily" | "minute"
 
     for model in models:
         for params in param_variants(model):
@@ -613,6 +770,7 @@ async def call_llm(messages: list[dict]) -> str:
                 )
                 text = completion.choices[0].message.content if completion.choices else ""
                 if text and text.strip():
+                    llm_state.set("ok")
                     return text
                 last_exc = RuntimeError("Empty response")
                 logger.warning("Empty response from %s", model)
@@ -623,15 +781,19 @@ async def call_llm(messages: list[dict]) -> str:
                 continue  # try simpler params
             except (groq.AuthenticationError, groq.PermissionDeniedError) as exc:
                 raise llm_error_from(exc) from exc
+            except groq.RateLimitError as exc:
+                last_exc = exc
+                rate_outcomes[model] = rate_limit_kind(exc)
+                logger.warning("Model %s hit a %s limit.", model, rate_outcomes[model])
+                break  # go to next model
             except (
-                groq.RateLimitError,
                 groq.APITimeoutError,
                 groq.APIConnectionError,
                 groq.InternalServerError,
             ) as exc:
                 last_exc = exc
                 logger.warning("Model %s failed (%s). Trying next model.", model, type(exc).__name__)
-                break  # go to next model
+                break
             except groq.APIStatusError as exc:
                 last_exc = exc
                 logger.warning("Model %s status error: %s", model, exc)
@@ -641,7 +803,58 @@ async def call_llm(messages: list[dict]) -> str:
                 logger.exception("Unexpected LLM error on %s", model)
                 break
 
+    # Every model ran out of its daily allowance: tell the user to change the key.
+    if rate_outcomes and len(rate_outcomes) == len(models) and all(
+        kind == "daily" for kind in rate_outcomes.values()
+    ):
+        llm_state.set("limit", "The daily limit of this key is finished.")
+        raise LLMError(429, LIMIT_MESSAGE, "api_limit")
+
     raise llm_error_from(last_exc or RuntimeError("Unknown"))
+
+
+async def check_llm_key(key: str) -> tuple[str, str]:
+    """Tests a chat key with a tiny request. Returns (ok | limit | invalid | unreachable, detail)."""
+    client = AsyncGroq(api_key=key, timeout=20.0, max_retries=0)
+    extra = {"extra_body": {"reasoning_effort": "low"}} if GROQ_MODEL.startswith("openai/gpt-oss") else {}
+    try:
+        await client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": "Say OK."}],
+            max_completion_tokens=32,
+            **extra,
+        )
+        return "ok", ""
+    except (groq.AuthenticationError, groq.PermissionDeniedError):
+        return "invalid", "Groq rejected this key."
+    except groq.RateLimitError as exc:
+        if rate_limit_kind(exc) == "daily":
+            return "limit", "The daily limit of this key is finished."
+        return "ok", ""
+    except (groq.BadRequestError, groq.NotFoundError):
+        return "ok", ""  # the key was accepted; the request or model name is the problem
+    except Exception as exc:  # noqa: BLE001
+        return "unreachable", type(exc).__name__
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
+
+
+async def check_stt_key(key: str) -> tuple[str, str]:
+    """Checks that Groq accepts a speech-to-text key (this does not use any quota)."""
+    client = AsyncGroq(api_key=key, timeout=20.0, max_retries=0)
+    try:
+        await client.models.list()
+        return "ok", ""
+    except (groq.AuthenticationError, groq.PermissionDeniedError):
+        return "invalid", "Groq rejected this key."
+    except groq.RateLimitError:
+        return "ok", ""
+    except Exception as exc:  # noqa: BLE001
+        return "unreachable", type(exc).__name__
+    finally:
+        with contextlib.suppress(Exception):
+            await client.close()
 
 
 class ParsedReply:
@@ -723,6 +936,13 @@ def parse_model_output(raw: str) -> ParsedReply:
 # Auth
 # ---------------------------------------------------------------------------
 
+def client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
 async def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
     if not APP_API_KEY:
         return
@@ -752,12 +972,9 @@ async def verify_admin(request: Request, x_admin_key: str | None = Header(defaul
         raise HTTPException(status_code=401, detail="Wrong admin key.")
 
 
-def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "unknown"
-    return request.client.host if request.client else "unknown"
-
+# ---------------------------------------------------------------------------
+# Request models
+# ---------------------------------------------------------------------------
 
 class ChatRequest(BaseModel):
     message: str
@@ -822,7 +1039,7 @@ class AlarmIn(BaseModel):
 
 
 class ConfigUpdate(BaseModel):
-    # None means "leave unchanged". For the WiFi password, see admin_save.
+    # None or empty means "leave unchanged" for keys. See admin_save for WiFi.
     wifi_ssid: str | None = None
     wifi_pass: str | None = None
     stt_key: str | None = None
@@ -833,22 +1050,26 @@ class ConfigUpdate(BaseModel):
     @field_validator("wifi_ssid")
     @classmethod
     def check_ssid(cls, value: str | None) -> str | None:
-        if value is not None and len(value) > 32:
-            raise ValueError("WiFi name can be at most 32 characters.")
+        if value is not None and len(value.encode("utf-8")) > 32:
+            raise ValueError("WiFi name can be at most 32 bytes.")
         return value
 
     @field_validator("wifi_pass")
     @classmethod
     def check_pass(cls, value: str | None) -> str | None:
-        if value and not 8 <= len(value) <= 63:
+        if value and not 8 <= len(value.encode("utf-8")) <= 63:
             raise ValueError("WiFi password must be 8 to 63 characters.")
         return value
 
     @field_validator("stt_key", "llm_key")
     @classmethod
     def check_key(cls, value: str | None) -> str | None:
-        if value is not None and len(value) > 200:
-            raise ValueError("API key is too long.")
+        if value is not None:
+            value = value.strip()
+            if len(value) > 200:
+                raise ValueError("API key is too long.")
+            if re.search(r"\s", value):
+                raise ValueError("API key cannot contain spaces.")
         return value
 
     @field_validator("tz_offset_min")
@@ -869,6 +1090,16 @@ class ConfigUpdate(BaseModel):
 class LedBody(BaseModel):
     on: bool
 
+
+class DeviceReport(BaseModel):
+    stt: Literal["ok", "limit", "invalid"]
+    detail: str = ""
+    key_tail: str = ""   # last characters of the key the board used, so old reports are ignored
+
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
 
 async def janitor() -> None:
     while True:
@@ -892,13 +1123,16 @@ async def lifespan(_: FastAPI):
 
     llm = build_llm()
     if llm is None:
-        logger.warning("No Groq key found. /chat will return 503 until one is set.")
+        llm_state.set("missing", "No chat key is set.")
+        logger.warning("No Groq key found. /chat returns an error until one is set in the panel.")
     else:
         logger.info("MEEK Groq connection configured (model: %s).", GROQ_MODEL)
     if not ADMIN_KEY:
         logger.warning("ADMIN_KEY is not set. The control panel is disabled.")
     if not APP_API_KEY:
         logger.warning("APP_API_KEY is not set. Device settings are disabled.")
+    if not vault.enabled:
+        logger.warning("FERNET_KEY is not set. WiFi password and API keys are saved as plain text.")
 
     task = asyncio.create_task(janitor())
     try:
@@ -930,11 +1164,11 @@ app.add_middleware(
 )
 
 
-def error_json(status: int, message: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=status,
-        content={"success": False, "assistant": "MEEK", "error": message, "status": status},
-    )
+def error_json(status: int, message: str, code: str | None = None) -> JSONResponse:
+    content = {"success": False, "assistant": "MEEK", "error": message, "status": status}
+    if code:
+        content["code"] = code
+    return JSONResponse(status_code=status, content=content)
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -957,7 +1191,7 @@ async def validation_error_handler(_: Request, exc: RequestValidationError):
 
 @app.exception_handler(LLMError)
 async def llm_error_handler(_: Request, exc: LLMError):
-    return error_json(exc.status, exc.message)
+    return error_json(exc.status, exc.message, exc.code)
 
 
 @app.exception_handler(Exception)
@@ -985,10 +1219,13 @@ async def health():
         "assistant": "MEEK",
         "version": VERSION,
         "groq_configured": llm is not None,
+        "chat_key_status": llm_state.status,
+        "speech_key_status": stt_state.status,
         "model": GROQ_MODEL,
         "fallback_model": GROQ_FALLBACK_MODEL or None,
         "memory_db": store.ok,
         "memory_storage": store.location,
+        "secrets_encrypted": vault.enabled,
         "active_sessions": len(sessions.data),
         "led_board_online": led.online,
         "uptime_seconds": int(time.time() - START_TIME),
@@ -1001,9 +1238,8 @@ async def chat(body: ChatRequest, request: Request):
         raise HTTPException(status_code=429, detail="Too many messages. Slow down a little.")
 
     if llm is None:
-        raise HTTPException(
-            status_code=503, detail="MEEK is not configured yet. The API key is missing."
-        )
+        llm_state.set("missing", "No chat key is set.")
+        raise LLMError(503, MISSING_MESSAGE, "api_missing")
 
     message = body.message
     session_id = body.session_id or uuid.uuid4().hex
@@ -1120,7 +1356,7 @@ async def led_poll(current: int = -1, wait: int = 0):
 
 
 # ---------------------------------------------------------------------------
-# Voice board: settings sync (needs APP_API_KEY)
+# Voice board: settings sync and key status reports (need APP_API_KEY)
 # ---------------------------------------------------------------------------
 
 @app.get("/device/config", dependencies=[Depends(verify_device)])
@@ -1133,7 +1369,8 @@ async def device_config(ssid: str = "", ip: str = "", rssi: int = 0, werr: str =
         "configured": int(cfg.get("version", 0)) > 0,
         "wifi_ssid": cfg["wifi_ssid"],
         "wifi_pass": cfg["wifi_pass"],
-        "stt_key": cfg["stt_key"],
+        "wifi_version": cfg["wifi_version"],
+        "stt_key": effective_stt_key(),
         "tz_offset_min": cfg["tz_offset_min"],
         "alarms": cfg["alarms"],
         "test_seq": cfg["test_seq"],
@@ -1141,18 +1378,40 @@ async def device_config(ssid: str = "", ip: str = "", rssi: int = 0, werr: str =
     }
 
 
+@app.post("/device/report", dependencies=[Depends(verify_device)])
+async def device_report(body: DeviceReport):
+    """The board tells the server whether its speech-to-text key works."""
+    board_info["last_seen"] = time.time()
+    current = effective_stt_key()
+    if body.key_tail and current and not current.endswith(body.key_tail):
+        return {"success": True, "ignored": True}  # report about an old key
+    stt_state.set(body.stt, body.detail[:120])
+    return {"success": True}
+
+
 # ---------------------------------------------------------------------------
 # Control panel (needs ADMIN_KEY)
 # ---------------------------------------------------------------------------
-
-def ago(t: float) -> int | None:
-    return int(time.time() - t) if t else None
-
 
 def key_hint(value: str) -> str:
     if not value:
         return ""
     return "ends with " + value[-4:] if len(value) >= 8 else "set"
+
+
+def board_online() -> bool:
+    return bool(board_info["last_seen"]) and time.time() - board_info["last_seen"] < 120
+
+
+def wifi_status() -> str:
+    """none | waiting | connected | failed"""
+    if not cfg["wifi_ssid"]:
+        return "none"
+    if board_info["wifi_err"]:
+        return "failed"
+    if board_online() and board_info["ssid"] == cfg["wifi_ssid"]:
+        return "connected"
+    return "waiting"
 
 
 @app.get("/ui", include_in_schema=False)
@@ -1161,7 +1420,7 @@ async def ui():
     for candidate in (base / "static" / "index.html", base / "index.html"):
         if candidate.is_file():
             return FileResponse(candidate, headers={"Cache-Control": "no-store"})
-    raise HTTPException(status_code=404, detail="index.html is missing next to main.py.")
+    raise HTTPException(status_code=404, detail="index.html is missing. Put it in the static folder.")
 
 
 @app.get("/admin/state", dependencies=[Depends(verify_admin)])
@@ -1171,13 +1430,18 @@ async def admin_state():
         "server_time": datetime.now(TZ).strftime("%d %b %Y, %I:%M %p"),
         "wifi_ssid": cfg["wifi_ssid"],
         "wifi_pass_set": bool(cfg["wifi_pass"]),
-        "stt_key_hint": key_hint(cfg["stt_key"]),
-        "llm_key_hint": key_hint(cfg["llm_key"] or GROQ_API_KEY),
+        "wifi_status": wifi_status(),
+        "stt_key_hint": key_hint(effective_stt_key()),
+        "llm_key_hint": key_hint(effective_llm_key()),
+        "llm": llm_state.public(),
+        "stt": stt_state.public(),
         "tz_offset_min": cfg["tz_offset_min"],
         "alarms": cfg["alarms"],
         "device_sync_enabled": bool(APP_API_KEY),
+        "storage": store.location,
+        "secrets_encrypted": vault.enabled,
         "board": {
-            "online": time.time() - board_info["last_seen"] < 120 if board_info["last_seen"] else False,
+            "online": board_online(),
             "seen_ago": ago(board_info["last_seen"]),
             "ssid": board_info["ssid"],
             "ip": board_info["ip"],
@@ -1190,50 +1454,122 @@ async def admin_state():
 
 @app.post("/admin/config", dependencies=[Depends(verify_admin)])
 async def admin_save(body: ConfigUpdate):
-    global llm
+    new_llm = (body.llm_key or "").strip()
+    new_stt = (body.stt_key or "").strip()
 
+    # 1) Test new keys BEFORE saving anything, so a typo never breaks the working setup.
+    llm_check = stt_check = ("", "")
+    if new_llm:
+        llm_check = await check_llm_key(new_llm)
+        if llm_check[0] == "invalid":
+            raise HTTPException(
+                status_code=400,
+                detail="Groq rejected the chat key. Nothing was saved. Check the key and try again.",
+            )
+    if new_stt:
+        stt_check = await check_stt_key(new_stt)
+        if stt_check[0] == "invalid":
+            raise HTTPException(
+                status_code=400,
+                detail="Groq rejected the speech-to-text key. Nothing was saved. Check the key and try again.",
+            )
+
+    # 2) Collect the changes.
     changes: dict = {}
+    notes: list[str] = []
+    warn = False
 
     if body.wifi_ssid and body.wifi_ssid.strip():
         new_ssid = body.wifi_ssid.strip()
         if new_ssid != cfg["wifi_ssid"]:
             # A new network never inherits the old password (empty = open network)
             changes["wifi_pass"] = body.wifi_pass or ""
-            board_info["wifi_err"] = ""
         elif body.wifi_pass:
             changes["wifi_pass"] = body.wifi_pass
         changes["wifi_ssid"] = new_ssid
+        changes["wifi_version"] = int(time.time())   # saving again makes the board retry
+        board_info["wifi_err"] = ""
+        notes.append("WiFi saved. The voice board tries it within about 10 seconds.")
 
-    if body.stt_key and body.stt_key.strip():
-        changes["stt_key"] = body.stt_key.strip()
-    if body.llm_key and body.llm_key.strip():
-        changes["llm_key"] = body.llm_key.strip()
+    if new_stt:
+        changes["stt_key"] = new_stt
+        stt_state.set("unknown", "New key saved. Waiting for the next voice message.")
+        notes.append("Speech-to-text key saved. The board takes it within about 10 seconds.")
+    if new_llm:
+        changes["llm_key"] = new_llm
     if body.tz_offset_min is not None:
         changes["tz_offset_min"] = body.tz_offset_min
     if body.alarms is not None:
         changes["alarms"] = [a.model_dump() for a in body.alarms]
+        notes.append("Birthday schedule saved.")
 
     if not changes:
-        return {"success": True, "message": "Nothing to change.", "saved_to_disk": True}
+        return {
+            "success": True,
+            "message": "Nothing to change.",
+            "saved_to_disk": True,
+            "warning": False,
+            "llm": llm_state.public(),
+            "stt": stt_state.public(),
+        }
 
+    # 3) Apply and save.
     cfg.update(changes)
     cfg["version"] = int(time.time())
     saved = await asyncio.to_thread(
-        store.save_settings, {k: json.dumps(cfg[k]) for k in (*changes, "version")}
+        store.save_settings, settings_payload((*changes, "version"))
     )
 
-    if "llm_key" in changes:
-        old, llm = llm, build_llm()
-        if old is not None:
-            task = asyncio.create_task(_close_later(old))
-            _background.add(task)
-            task.add_done_callback(_background.discard)
+    # 4) Chat key: switch to it right now and start answering again.
+    if new_llm:
+        swap_llm()
+        status, detail = llm_check
+        if status == "ok":
+            llm_state.set("ok")
+            notes.append("Chat key saved and working. MEEK is answering again.")
+        elif status == "limit":
+            llm_state.set("limit", detail)
+            notes.append("Chat key saved, but this key has also reached its limit. Try another key.")
+            warn = True
+        else:
+            llm_state.set("unknown", "Groq could not be reached to test the key.")
+            notes.append("Chat key saved. Groq could not be reached to test it.")
+
+    if not saved:
+        notes.append("Applied, but it could not be saved to disk, so it may be lost on restart.")
+        warn = True
 
     return {
         "success": True,
-        "message": "Saved. The voice board picks it up within about 10 seconds.",
+        "message": " ".join(notes),
         "saved_to_disk": saved,
+        "warning": warn,
+        "llm": llm_state.public(),
+        "stt": stt_state.public(),
     }
+
+
+@app.post("/admin/test-ai", dependencies=[Depends(verify_admin)])
+async def admin_test_ai():
+    """Runs a tiny real request with the current chat key and updates its status."""
+    key = effective_llm_key()
+    if not key:
+        llm_state.set("missing", "No chat key is set.")
+        return {"success": True, "message": MISSING_MESSAGE, "warning": True, "llm": llm_state.public()}
+
+    status, detail = await check_llm_key(key)
+    if status == "ok":
+        llm_state.set("ok")
+        message, warn = "The chat key works. MEEK can answer.", False
+    elif status == "limit":
+        llm_state.set("limit", detail)
+        message, warn = LIMIT_MESSAGE, True
+    elif status == "invalid":
+        llm_state.set("invalid", detail)
+        message, warn = INVALID_MESSAGE, True
+    else:
+        message, warn = "Groq could not be reached. Try again in a moment.", True
+    return {"success": True, "message": message, "warning": warn, "llm": llm_state.public()}
 
 
 @app.post("/admin/led", dependencies=[Depends(verify_admin)])
@@ -1246,5 +1582,5 @@ async def admin_led(body: LedBody):
 @app.post("/admin/test-beep", dependencies=[Depends(verify_admin)])
 async def admin_test_beep():
     cfg["test_seq"] = int(time.time())
-    await asyncio.to_thread(store.save_settings, {"test_seq": json.dumps(cfg["test_seq"])})
+    await asyncio.to_thread(store.save_settings, settings_payload(("test_seq",)))
     return {"success": True, "message": "Beep sent. The board plays it within about 10 seconds."}

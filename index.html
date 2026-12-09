@@ -6,8 +6,8 @@
 <title>MEEK control panel</title>
 <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#e8edf0;--surface:#fff;--ink:#16222b;--mute:#5b6a74;--line:#c9d3d9;--accent:#0e7c86;--accent-ink:#fff;--glow:#f5a300;--bad:#b3261e;--field:#f6f8f9}
-@media (prefers-color-scheme:dark){:root{--bg:#121a20;--surface:#1a252d;--ink:#e6edf1;--mute:#93a3ad;--line:#2d3b45;--accent:#3fb6c1;--accent-ink:#06262a;--glow:#ffc233;--bad:#ff8a80;--field:#14202a}}
+:root{--bg:#e8edf0;--surface:#fff;--ink:#16222b;--mute:#5b6a74;--line:#c9d3d9;--accent:#0e7c86;--accent-ink:#fff;--glow:#f5a300;--bad:#b3261e;--good:#1f7a45;--field:#f6f8f9;--warnbg:#fdecea}
+@media (prefers-color-scheme:dark){:root{--bg:#121a20;--surface:#1a252d;--ink:#e6edf1;--mute:#93a3ad;--line:#2d3b45;--accent:#3fb6c1;--accent-ink:#06262a;--glow:#ffc233;--bad:#ff8a80;--good:#6fd39a;--field:#14202a;--warnbg:#3a1f1d}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif}
 main{max-width:820px;margin:0 auto;padding:28px 18px 60px}
@@ -17,25 +17,31 @@ p{margin:0}.mute{color:var(--mute);font-size:.9rem}
 header{display:flex;gap:16px;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;margin-bottom:22px}
 .chips{display:flex;gap:8px;flex-wrap:wrap}
 .chip{border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:4px 12px;font-size:.85rem;display:flex;gap:8px;align-items:center}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--line)}.on .dot{background:#2e9e5b}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--line)}
+.chip.ok .dot{background:#2e9e5b}.chip.bad .dot{background:var(--bad)}.chip.warn .dot{background:var(--glow)}
+.banner{border:1px solid var(--bad);background:var(--warnbg);border-radius:10px;padding:12px 14px;margin-bottom:18px}
+.banner p+p{margin-top:6px}.banner a{color:var(--ink);font-weight:600}
 section{display:grid;grid-template-columns:200px 1fr;gap:18px;padding:22px 0;border-top:1px solid var(--line)}
 @media (max-width:640px){section{grid-template-columns:1fr;gap:10px}}
 label{display:block;font-weight:600;font-size:.9rem;margin:12px 0 4px}label:first-child{margin-top:0}
 input{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--ink);font:inherit}
 input[type=checkbox]{width:auto}
-input:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1 1 140px}
 button{font:inherit;font-weight:600;border-radius:8px;padding:10px 16px;border:1px solid var(--line);background:var(--surface);color:var(--ink);cursor:pointer}
 button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 button.link{border:0;background:none;color:var(--bad);padding:4px 8px}
+button:disabled{opacity:.6;cursor:wait}
 .actions{margin-top:14px;display:flex;gap:10px;flex-wrap:wrap}
+.state{margin-top:6px;font-size:.9rem;font-weight:600}
+.state.ok{color:var(--good)}.state.bad{color:var(--bad)}.state.warn{color:var(--mute)}
 #lamp{width:120px;height:120px;border-radius:50%;border:2px solid var(--line);background:var(--field);cursor:pointer;padding:0;font-size:1rem;transition:background .2s,box-shadow .2s,border-color .2s}
 #lamp.lit{background:var(--glow);border-color:var(--glow);color:#3a2800;box-shadow:0 0 0 8px color-mix(in srgb,var(--glow) 25%,transparent),0 0 44px 10px color-mix(in srgb,var(--glow) 55%,transparent)}
 .lampbox{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
 ul{list-style:none;margin:0 0 14px;padding:0}
 li{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
 .check{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:400}
-#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw;text-align:center}
 #toast.show{opacity:1}#toast.err{background:var(--bad);color:#fff}
 #login{max-width:380px;margin:12vh auto 0}
 .hide{display:none!important}
@@ -57,33 +63,42 @@ li{display:flex;justify-content:space-between;align-items:center;gap:10px;paddin
       <div><h1>MEEK control panel</h1><p class="mute" id="srvTime"></p></div>
       <div class="chips">
         <div class="chip" id="chipBoard"><span class="dot"></span><span id="txtBoard">Voice board</span></div>
+        <div class="chip" id="chipLlm"><span class="dot"></span><span id="txtLlm">Chat key</span></div>
+        <div class="chip" id="chipStt"><span class="dot"></span><span id="txtStt">Speech key</span></div>
       </div>
     </header>
+
+    <div class="banner hide" id="banner" role="alert"></div>
 
     <section>
       <div><h2>LED</h2><p class="mute">Also works by voice: say "turn on the LED".</p></div>
       <div class="lampbox">
         <button id="lamp" aria-pressed="false">Off</button>
-        <p class="mute" id="ledNote">Tap the lamp to switch the LED.</p>
+        <p class="mute" id="ledNote">Tap the lamp. The voice board then switches the LED through its hotspot, within about 15 seconds.</p>
       </div>
     </section>
 
     <section>
       <div><h2>WiFi</h2><p class="mute">For the voice board. It tries the new network and goes back to the old one if it cannot connect. Use a 2.4 GHz network.</p></div>
       <div>
-        <label for="ssid">WiFi name</label><input id="ssid" autocomplete="off">
-        <label for="pass">WiFi password</label><input id="pass" type="password" autocomplete="new-password">
+        <label for="ssid">WiFi name</label><input id="ssid" autocomplete="off" maxlength="32">
+        <label for="pass">WiFi password</label><input id="pass" type="password" autocomplete="new-password" maxlength="63">
         <div class="actions"><button class="primary" id="saveWifi">Save WiFi</button></div>
-        <p class="mute" id="wifiNote" style="margin-top:10px"></p>
+        <p class="state warn" id="wifiNote"></p>
       </div>
     </section>
 
-    <section>
-      <div><h2>API keys</h2><p class="mute">Leave a field empty to keep the current key.</p></div>
+    <section id="keys">
+      <div><h2>API keys</h2><p class="mute">When a key reaches its limit, paste a new one and save. MEEK switches to it at once, no restart needed. Leave a field empty to keep the current key.</p></div>
       <div>
-        <label for="sttKey">Speech-to-text key (voice board)</label><input id="sttKey" type="password" autocomplete="off">
-        <label for="llmKey">Chat key (this server)</label><input id="llmKey" type="password" autocomplete="off">
-        <div class="actions"><button class="primary" id="saveKeys">Save keys</button></div>
+        <label for="llmKey">Chat key (this server)</label><input id="llmKey" type="password" autocomplete="off" spellcheck="false">
+        <p class="state warn" id="llmNote"></p>
+        <label for="sttKey">Speech-to-text key (voice board)</label><input id="sttKey" type="password" autocomplete="off" spellcheck="false">
+        <p class="state warn" id="sttNote"></p>
+        <div class="actions">
+          <button class="primary" id="saveKeys">Save keys</button>
+          <button id="testLlm">Test chat key</button>
+        </div>
       </div>
     </section>
 
@@ -105,29 +120,56 @@ li{display:flex;justify-content:space-between;align-items:center;gap:10px;paddin
         </div>
       </div>
     </section>
+
+    <p class="mute" id="storeNote" style="margin-top:8px"></p>
   </div>
 </main>
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 const $ = s => document.querySelector(s);
-let key = sessionStorage.getItem('meekKey') || '', alarms = [], filled = false, timer = null, savedSsid = '';
+let key = sessionStorage.getItem('meekKey') || '', alarms = [], timer = null, savedSsid = '', offline = false, warnedSync = false;
 
 function toast(msg, bad) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' err' : '');
-  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', 3500);
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', 4500);
 }
 async function api(path, body) {
-  const r = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: {'content-type': 'application/json', 'x-admin-key': key},
-    body: body === undefined ? undefined : JSON.stringify(body)
-  });
+  let r;
+  try {
+    r = await fetch(path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {'content-type': 'application/json', 'x-admin-key': key},
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+  } catch (e) { throw new Error('Cannot reach the server. It may be waking up, try again in a minute.'); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || 'Error ' + r.status);
   return j;
 }
+async function busy(btn, fn) {
+  btn.disabled = true;
+  try { await fn(); } finally { btn.disabled = false; }
+}
 const ago = s => s == null ? 'never seen' : s < 60 ? 'seen ' + s + 's ago' : 'seen ' + Math.round(s / 60) + ' min ago';
+const since = s => s == null ? '' : s < 60 ? ' (just now)' : s < 3600 ? ' (' + Math.round(s / 60) + ' min ago)' : ' (' + Math.round(s / 3600) + ' h ago)';
+
+const KEY_LABEL = {ok: 'working', limit: 'limit reached', invalid: 'rejected', missing: 'not set', unknown: 'not tested yet'};
+const KEY_CLASS = {ok: 'ok', limit: 'bad', invalid: 'bad', missing: 'bad', unknown: 'warn'};
+
+function keyNote(el, st, kind) {
+  const label = KEY_LABEL[st.status] || st.status;
+  let text = (kind === 'llm' ? 'Chat key: ' : 'Speech-to-text key: ') + label + since(st.seen_ago);
+  if (st.status === 'limit') text += '. Paste a new key above and press Save keys.';
+  else if (st.status === 'invalid') text += '. Paste a new key above and press Save keys.';
+  else if (st.status === 'missing') text += '. Paste a key above and press Save keys.';
+  else if (st.detail && st.status === 'unknown') text += '. ' + st.detail;
+  el.textContent = text;
+  el.className = 'state ' + (KEY_CLASS[st.status] || 'warn');
+}
+function chip(id, txt, cls, text) {
+  $(id).className = 'chip ' + cls; $(txt).textContent = text;
+}
 
 function renderAlarms() {
   const ul = $('#alarmList'); ul.textContent = '';
@@ -140,73 +182,132 @@ function renderAlarms() {
     li.append(s, b); ul.append(li);
   });
 }
+
 function render(s, first) {
   savedSsid = s.wifi_ssid;
   $('#srvTime').textContent = 'Server time ' + s.server_time;
   const b = s.board, l = s.led;
-  $('#chipBoard').className = 'chip' + (b.online ? ' on' : '');
-  $('#txtBoard').textContent = 'Voice board ' + (b.online ? 'online' + (b.ssid ? ' on ' + b.ssid : '') : ago(b.seen_ago));
 
-  const wn = $('#wifiNote');
-  if (b.wifi_err) {
-    wn.textContent = 'The board could not join "' + s.wifi_ssid + '": ' + b.wifi_err + '. It stayed on the old WiFi.';
-    wn.style.color = 'var(--bad)';
-  } else if (b.online && b.ssid && b.ssid === s.wifi_ssid) {
-    wn.textContent = 'The board is connected to ' + b.ssid + '.';
-    wn.style.color = '';
-  } else {
-    wn.textContent = '';
+  chip('#chipBoard', '#txtBoard', b.online ? 'ok' : 'warn', 'Voice board ' + (b.online ? 'online' + (b.ssid ? ' on ' + b.ssid : '') : ago(b.seen_ago)));
+  chip('#chipLlm', '#txtLlm', KEY_CLASS[s.llm.status] || 'warn', 'Chat key ' + (KEY_LABEL[s.llm.status] || ''));
+  chip('#chipStt', '#txtStt', KEY_CLASS[s.stt.status] || 'warn', 'Speech key ' + (KEY_LABEL[s.stt.status] || ''));
+
+  // Problems that need the user
+  const issues = [];
+  if (s.llm.status === 'limit') issues.push('The chat key has reached its limit, so MEEK cannot answer. Paste a new chat key below.');
+  if (s.llm.status === 'invalid') issues.push('Groq rejected the chat key, so MEEK cannot answer. Paste a new chat key below.');
+  if (s.llm.status === 'missing') issues.push('No chat key is set, so MEEK cannot answer. Paste a chat key below.');
+  if (s.stt.status === 'limit') issues.push('The speech-to-text key has reached its limit, so MEEK cannot hear you. Paste a new speech key below.');
+  if (s.stt.status === 'invalid') issues.push('Groq rejected the speech-to-text key, so MEEK cannot hear you. Paste a new speech key below.');
+  const banner = $('#banner');
+  banner.textContent = '';
+  issues.forEach(t => { const p = document.createElement('p'); p.textContent = t; banner.append(p); });
+  if (issues.length) {
+    const p = document.createElement('p'), a = document.createElement('a');
+    a.href = '#keys'; a.textContent = 'Go to API keys'; p.append(a); banner.append(p);
   }
+  banner.classList.toggle('hide', !issues.length);
+
+  // WiFi status
+  const wn = $('#wifiNote');
+  if (s.wifi_status === 'failed') {
+    wn.textContent = 'The board could not join "' + s.wifi_ssid + '": ' + b.wifi_err + '. It stayed on the old WiFi. Fix the details and save again.';
+    wn.className = 'state bad';
+  } else if (s.wifi_status === 'connected') {
+    wn.textContent = 'The board is connected to ' + b.ssid + '.';
+    wn.className = 'state ok';
+  } else if (s.wifi_status === 'waiting') {
+    wn.textContent = b.online
+      ? 'Saved. Waiting for the board to join "' + s.wifi_ssid + '" (it checks every 10 seconds).'
+      : 'Saved. The board is offline and will apply it when it powers on.';
+    wn.className = 'state warn';
+  } else { wn.textContent = ''; wn.className = 'state warn'; }
+
+  keyNote($('#llmNote'), s.llm, 'llm');
+  keyNote($('#sttNote'), s.stt, 'stt');
 
   const lamp = $('#lamp'); lamp.className = l.on ? 'lit' : ''; lamp.textContent = l.on ? 'On' : 'Off'; lamp.setAttribute('aria-pressed', l.on);
-  $('#ledNote').textContent = 'Tap the lamp. The voice board then switches the LED through its hotspot, within about 15 seconds.';
+
+  $('#pass').placeholder = s.wifi_pass_set ? 'Saved. Type to change.' : '';
+  $('#sttKey').placeholder = s.stt_key_hint || 'Not set';
+  $('#llmKey').placeholder = s.llm_key_hint || 'Not set';
+
+  const notes = [];
+  if (s.storage !== 'configured') notes.push('Settings are stored in ' + s.storage + ' mode and may be lost when the server restarts. Attach a disk on Render and set DATA_DIR.');
+  if (!s.secrets_encrypted) notes.push('Set FERNET_KEY on the server to encrypt the WiFi password and API keys.');
+  $('#storeNote').textContent = notes.join(' ');
+
   if (first) {
     $('#ssid').value = s.wifi_ssid; $('#tz').value = s.tz_offset_min; alarms = s.alarms.slice(); renderAlarms();
-    $('#pass').placeholder = s.wifi_pass_set ? 'Saved. Type to change.' : '';
-    $('#sttKey').placeholder = s.stt_key_hint || 'Not set';
-    $('#llmKey').placeholder = s.llm_key_hint || 'Not set';
     if (!s.device_sync_enabled) toast('Set APP_API_KEY on Render so the voice board can receive these settings.', true);
   }
 }
+
 async function refresh(first) {
-  try { render(await api('/admin/state'), first); }
-  catch (e) { if (first) { logout(); toast(e.message, true); } }
+  try {
+    render(await api('/admin/state'), first);
+    offline = false;
+  } catch (e) {
+    if (first) { logout(); toast(e.message, true); }
+    else if (!offline) { offline = true; toast(e.message, true); }
+  }
 }
 function logout() { sessionStorage.removeItem('meekKey'); clearInterval(timer); $('#app').classList.add('hide'); $('#login').classList.remove('hide'); }
 function start() { $('#login').classList.add('hide'); $('#app').classList.remove('hide'); refresh(true); clearInterval(timer); timer = setInterval(() => refresh(false), 5000); }
 
-async function save(body, ok) {
-  try { const r = await api('/admin/config', body); toast(r.saved_to_disk === false ? 'Applied, but could not be saved to disk.' : (ok || r.message), r.saved_to_disk === false); }
-  catch (e) { toast(e.message, true); }
+async function save(body, fallbackMsg) {
+  try {
+    const r = await api('/admin/config', body);
+    toast(r.message || fallbackMsg, r.warning || r.saved_to_disk === false);
+    await refresh(false);
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
 }
+
 $('#unlock').onclick = async () => {
   key = $('#adminKey').value.trim(); if (!key) return;
   try { await api('/admin/state'); sessionStorage.setItem('meekKey', key); start(); }
   catch (e) { toast(e.message, true); }
 };
 $('#adminKey').onkeydown = e => { if (e.key === 'Enter') $('#unlock').click(); };
+
 $('#lamp').onclick = async () => {
-  try { const r = await api('/admin/led', {on: $('#lamp').getAttribute('aria-pressed') !== 'true'}); render(await api('/admin/state'), false); }
+  try { await api('/admin/led', {on: $('#lamp').getAttribute('aria-pressed') !== 'true'}); await refresh(false); }
   catch (e) { toast(e.message, true); }
 };
-$('#saveWifi').onclick = async () => {
+
+$('#saveWifi').onclick = ev => busy(ev.currentTarget, async () => {
   const ssid = $('#ssid').value.trim(), pass = $('#pass').value;
   if (!ssid) return toast('Type the WiFi name.', true);
   if (ssid !== savedSsid && !pass) return toast('Type the password for the new WiFi.', true);
-  await save({wifi_ssid: ssid, wifi_pass: pass}, 'WiFi saved. The voice board tries it within about 10 seconds.');
-  $('#pass').value = '';
-};
-$('#saveKeys').onclick = async () => {
-  await save({stt_key: $('#sttKey').value, llm_key: $('#llmKey').value}, 'Keys saved.');
-  $('#sttKey').value = $('#llmKey').value = ''; refresh(true);
-};
+  if (pass && (pass.length < 8 || pass.length > 63)) return toast('The WiFi password must be 8 to 63 characters.', true);
+  if (await save({wifi_ssid: ssid, wifi_pass: pass}, 'WiFi saved.')) $('#pass').value = '';
+});
+
+$('#saveKeys').onclick = ev => busy(ev.currentTarget, async () => {
+  const llmKey = $('#llmKey').value.trim(), sttKey = $('#sttKey').value.trim();
+  if (!llmKey && !sttKey) return toast('Paste a key first.', true);
+  toast('Checking the key with Groq...');
+  const body = {};
+  if (llmKey) body.llm_key = llmKey;
+  if (sttKey) body.stt_key = sttKey;
+  if (await save(body, 'Keys saved.')) { $('#llmKey').value = ''; $('#sttKey').value = ''; }
+});
+
+$('#testLlm').onclick = ev => busy(ev.currentTarget, async () => {
+  try { const r = await api('/admin/test-ai', {}); toast(r.message, r.warning); await refresh(false); }
+  catch (e) { toast(e.message, true); }
+});
+
 $('#addAlarm').onclick = () => {
   const date = $('#aDate').value, time = $('#aTime').value;
   if (!date || !time) return toast('Pick a date and a time first.', true);
+  if (alarms.length >= 10) return toast('You can add at most 10 alarms.', true);
   alarms.push({label: $('#aLabel').value.trim(), date, time, yearly: $('#aYearly').checked});
   $('#aLabel').value = ''; renderAlarms(); toast('Added. Press Save schedule to send it to the board.');
 };
-$('#saveAlarms').onclick = () => save({alarms, tz_offset_min: parseInt($('#tz').value, 10) || 0}, 'Schedule saved.');
+$('#saveAlarms').onclick = ev => busy(ev.currentTarget, () =>
+  save({alarms, tz_offset_min: parseInt($('#tz').value, 10) || 0}, 'Schedule saved.'));
 $('#testBeep').onclick = async () => { try { toast((await api('/admin/test-beep', {})).message); } catch (e) { toast(e.message, true); } };
 
 if (key) start();

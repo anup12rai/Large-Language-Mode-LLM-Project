@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: large-language-mode-llm-project
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: GROQ_API_KEY
+        sync: false
+      - key: APP_API_KEY
+        sync: false
+      - key: ADMIN_KEY
+        sync: false
+      - key: FERNET_KEY
+        sync: false
+      - key: DEFAULT_TIMEZONE
+        value: Asia/Kathmandu
+      - key: DATA_DIR
+        value: ./data
