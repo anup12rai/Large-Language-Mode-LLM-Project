@@ -21,13 +21,14 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from groq import AsyncGroq
 from pydantic import BaseModel, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
 load_dotenv()
 
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 START_TIME = time.time()
 
 
@@ -41,7 +42,8 @@ def env_int(name: str, default: int, minimum: int = 1) -> int:
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
 GROQ_FALLBACK_MODEL = (os.getenv("GROQ_FALLBACK_MODEL") or "").strip()
-APP_API_KEY = (os.getenv("APP_API_KEY") or "").strip()
+APP_API_KEY = (os.getenv("APP_API_KEY") or "").strip()      # used by the boards
+ADMIN_KEY = (os.getenv("ADMIN_KEY") or "").strip()          # used by the web panel
 
 ALLOWED_ORIGINS = [
     o.strip() for o in (os.getenv("ALLOWED_ORIGINS") or "*").split(",") if o.strip()
@@ -58,6 +60,7 @@ MAX_FACT_CHARS = 300
 MAX_FACTS_PER_MESSAGE = 5
 MAX_MEMORY_PROMPT_CHARS = 4000
 MAX_SESSIONS = 5000
+MAX_ALARMS = 10
 
 LOG_LEVEL = (os.getenv("LOG_LEVEL") or "INFO").upper()
 logging.basicConfig(
@@ -75,6 +78,23 @@ ID_PATTERN = r"^[A-Za-z0-9_\-]{1,64}$"
 ID_RE = re.compile(ID_PATTERN)
 
 llm: AsyncGroq | None = None
+
+# ---------------------------------------------------------------------------
+# Settings edited from the web panel (saved in the same SQLite file as memories)
+# ---------------------------------------------------------------------------
+
+DEFAULT_CFG = {
+    "wifi_ssid": "",
+    "wifi_pass": "",
+    "stt_key": "",        # Groq key used by the voice board for speech-to-text
+    "llm_key": "",        # Groq key used by this server for chat (overrides GROQ_API_KEY)
+    "tz_offset_min": 345,  # Nepal = UTC+5:45
+    "alarms": [],
+    "test_seq": 0,
+    "version": 0,
+}
+cfg: dict = dict(DEFAULT_CFG)
+board_info: dict = {"last_seen": 0.0, "ssid": "", "ip": "", "rssi": 0}
 
 SYSTEM_TEMPLATE = """
 You are MEEK, a witty, warm, multilingual AI friend powered by Groq.
@@ -105,9 +125,16 @@ MEMORY
 - Never store passwords, card numbers, OTPs, API keys or government ID numbers. Decline playfully.
 - When you save or forget something, confirm it briefly in your reply.
 
+DEVICE CONTROL
+- You control one wireless LED. When the user clearly commands it now, in any language, to turn the LED (or light, lamp, bulb, batti) on, set "led" to "on". To turn it off, set "led" to "off". Otherwise "led" must be "none".
+- Do not act when the user only talks about the LED, asks about it, or negates it ("do not turn it on").
+- The LED is currently <<LED>>. If it is already in the requested state, say so and set "led" to "none".
+- When you switch the LED, confirm briefly, for example "Done, the LED is on."
+- If the user asks you to play or sing happy birthday or the birthday tune, set "birthday" to true and reply with something short and cheerful. Otherwise "birthday" is false.
+
 OUTPUT FORMAT
 Respond with ONLY one JSON object, no code fences, no extra text:
-{"reply": "your answer", "memorize": [], "forget": [], "forget_all": false}
+{"reply": "your answer", "memorize": [], "forget": [], "forget_all": false, "led": "none", "birthday": false}
 
 CONTEXT
 - Current time: <<NOW>> (<<TZ>>)
@@ -118,7 +145,9 @@ LONG-TERM MEMORIES
 """.strip()
 
 
-def build_system_prompt(memories: list[tuple[int, str]], script_hint: str) -> str:
+def build_system_prompt(
+    memories: list[tuple[int, str]], script_hint: str, led_on: bool
+) -> str:
     now = datetime.now(TZ).strftime("%A, %d %B %Y, %I:%M %p")
 
     lines: list[str] = []
@@ -141,8 +170,10 @@ def build_system_prompt(memories: list[tuple[int, str]], script_hint: str) -> st
         SYSTEM_TEMPLATE.replace("<<NOW>>", now)
         .replace("<<TZ>>", str(getattr(TZ, "key", "UTC")))
         .replace("<<SCRIPT>>", hint)
+        .replace("<<LED>>", "ON" if led_on else "OFF")
         .replace("<<MEMORIES>>", mem_block)
     )
+
 
 LANGUAGE_RANGES = {
     "Devanagari": (0x0900, 0x097F),
@@ -182,6 +213,7 @@ def detect_language(message: str) -> str:
     if counts:
         return max(counts, key=counts.get)
     return "Latin"
+
 
 EMOJI_RE = re.compile(
     "["
@@ -241,6 +273,11 @@ class MemoryStore:
             "created_at REAL NOT NULL)"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_user ON memories(user_id)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings ("
+            "key TEXT PRIMARY KEY,"
+            "value TEXT NOT NULL)"
+        )
         conn.commit()
         self.conn = conn
 
@@ -271,6 +308,40 @@ class MemoryStore:
     @property
     def ok(self) -> bool:
         return self.conn is not None
+
+    # ----- settings -----
+
+    def load_settings(self) -> dict[str, str]:
+        if not self.conn:
+            return {}
+        try:
+            with self.lock:
+                rows = self.conn.execute("SELECT key, value FROM settings").fetchall()
+            return {str(k): str(v) for k, v in rows}
+        except sqlite3.Error:
+            logger.exception("load_settings failed")
+            return {}
+
+    def save_settings(self, items: dict[str, str]) -> bool:
+        if not self.conn:
+            return False
+        try:
+            with self.lock:
+                for key, value in items.items():
+                    self.conn.execute(
+                        "INSERT INTO settings(key, value) VALUES (?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, value),
+                    )
+                self.conn.commit()
+            return True
+        except sqlite3.Error:
+            logger.exception("save_settings failed")
+            with contextlib.suppress(Exception):
+                self.conn.rollback()
+            return False
+
+    # ----- memories -----
 
     def list_facts(self, user_id: str, limit: int) -> list[tuple[int, str]]:
         if not self.conn:
@@ -363,6 +434,7 @@ class MemoryStore:
                 self.conn.rollback()
             return 0
 
+
 class SessionStore:
     def __init__(self) -> None:
         self.data: dict[str, dict] = {}
@@ -388,7 +460,14 @@ class SessionStore:
             {
                 "role": "assistant",
                 "content": json.dumps(
-                    {"reply": reply, "memorize": [], "forget": [], "forget_all": False},
+                    {
+                        "reply": reply,
+                        "memorize": [],
+                        "forget": [],
+                        "forget_all": False,
+                        "led": "none",
+                        "birthday": False,
+                    },
                     ensure_ascii=False,
                 ),
             }
@@ -410,6 +489,7 @@ class SessionStore:
         for sid in stale:
             self.data.pop(sid, None)
         return len(stale)
+
 
 class RateLimiter:
     def __init__(self, limit: int, window: int = 60) -> None:
@@ -437,9 +517,53 @@ class RateLimiter:
                 self.hits.pop(key, None)
 
 
+class LedState:
+    """The wireless LED. The LED board long-polls /led and wakes up the moment this changes."""
+
+    def __init__(self) -> None:
+        self.on = False
+        self.changed = asyncio.Event()
+        self.last_seen = 0.0
+
+    def set(self, on: bool) -> bool:
+        if on == self.on:
+            return False
+        self.on = on
+        old, self.changed = self.changed, asyncio.Event()
+        old.set()
+        return True
+
+    @property
+    def online(self) -> bool:
+        return time.time() - self.last_seen < 45
+
+
 store = MemoryStore()
 sessions = SessionStore()
 limiter = RateLimiter(RATE_LIMIT_PER_MIN)
+admin_limiter = RateLimiter(120)
+led = LedState()
+_background: set[asyncio.Task] = set()
+
+
+def load_config() -> None:
+    for key, raw in store.load_settings().items():
+        if key in cfg:
+            with contextlib.suppress(ValueError):
+                cfg[key] = json.loads(raw)
+
+
+def build_llm() -> AsyncGroq | None:
+    key = (cfg.get("llm_key") or GROQ_API_KEY or "").strip()
+    if not key:
+        return None
+    return AsyncGroq(api_key=key, timeout=30.0, max_retries=1)
+
+
+async def _close_later(client: AsyncGroq) -> None:
+    await asyncio.sleep(60)  # let requests that are still running finish
+    with contextlib.suppress(Exception):
+        await client.close()
 
 
 class LLMError(Exception):
@@ -471,7 +595,8 @@ def llm_error_from(exc: Exception) -> LLMError:
 
 
 async def call_llm(messages: list[dict]) -> str:
-    if llm is None:
+    client = llm
+    if client is None:
         raise LLMError(503, "MEEK is not configured yet. The API key is missing.")
 
     models = [GROQ_MODEL]
@@ -483,7 +608,7 @@ async def call_llm(messages: list[dict]) -> str:
     for model in models:
         for params in param_variants(model):
             try:
-                completion = await llm.chat.completions.create(
+                completion = await client.chat.completions.create(
                     model=model, messages=messages, **params
                 )
                 text = completion.choices[0].message.content if completion.choices else ""
@@ -520,11 +645,21 @@ async def call_llm(messages: list[dict]) -> str:
 
 
 class ParsedReply:
-    def __init__(self, reply: str, memorize=None, forget=None, forget_all=False):
+    def __init__(
+        self,
+        reply: str,
+        memorize=None,
+        forget=None,
+        forget_all=False,
+        led_cmd: str | None = None,
+        birthday: bool = False,
+    ):
         self.reply = reply
         self.memorize: list[str] = memorize or []
         self.forget: list[int] = forget or []
         self.forget_all = forget_all
+        self.led_cmd = led_cmd      # "on", "off" or None
+        self.birthday = birthday
 
 
 def normalize_fact(value) -> str:
@@ -560,13 +695,22 @@ def parse_model_output(raw: str) -> ParsedReply:
                         except (TypeError, ValueError):
                             continue
 
+                led_raw = obj.get("led")
+                led_cmd = None
+                if isinstance(led_raw, str) and led_raw.strip().lower() in ("on", "off"):
+                    led_cmd = led_raw.strip().lower()
+
                 return ParsedReply(
-                    obj["reply"], facts, ids, obj.get("forget_all") is True
+                    obj["reply"],
+                    facts,
+                    ids,
+                    obj.get("forget_all") is True,
+                    led_cmd,
+                    obj.get("birthday") is True,
                 )
         except (json.JSONDecodeError, ValueError):
             pass
 
-        
         match = re.search(r'"reply"\s*:\s*"((?:[^"\\]|\\.)*)"', text, re.DOTALL)
         if match:
             with contextlib.suppress(json.JSONDecodeError):
@@ -574,12 +718,38 @@ def parse_model_output(raw: str) -> ParsedReply:
 
     return ParsedReply(text)
 
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
 async def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
     if not APP_API_KEY:
         return
     supplied = (x_api_key or "").encode("utf-8")
     if not hmac.compare_digest(supplied, APP_API_KEY.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+async def verify_device(x_api_key: str | None = Header(default=None)) -> None:
+    """Like verify_api_key, but never open: the config contains the WiFi password and keys."""
+    if not APP_API_KEY:
+        raise HTTPException(
+            status_code=503, detail="Set APP_API_KEY on the server to enable device settings."
+        )
+    await verify_api_key(x_api_key)
+
+
+async def verify_admin(request: Request, x_admin_key: str | None = Header(default=None)) -> None:
+    if not ADMIN_KEY:
+        raise HTTPException(
+            status_code=503, detail="Set ADMIN_KEY on the server to use the control panel."
+        )
+    if not admin_limiter.check(client_ip(request)):
+        raise HTTPException(status_code=429, detail="Too many requests. Wait a minute.")
+    supplied = (x_admin_key or "").encode("utf-8")
+    if not hmac.compare_digest(supplied, ADMIN_KEY.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Wrong admin key.")
 
 
 def client_ip(request: Request) -> str:
@@ -619,12 +789,94 @@ class ChatRequest(BaseModel):
         return value
 
 
+class AlarmIn(BaseModel):
+    label: str = ""
+    date: str
+    time: str
+    yearly: bool = True
+
+    @field_validator("label")
+    @classmethod
+    def check_label(cls, value: str) -> str:
+        return re.sub(r"\s+", " ", value.replace("\x00", "")).strip()[:40]
+
+    @field_validator("date")
+    @classmethod
+    def check_date(cls, value: str) -> str:
+        value = value.strip()
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError("Date must look like 2026-12-25.")
+        return value
+
+    @field_validator("time")
+    @classmethod
+    def check_time(cls, value: str) -> str:
+        value = value.strip()
+        try:
+            datetime.strptime(value, "%H:%M")
+        except ValueError:
+            raise ValueError("Time must look like 07:30.")
+        return value
+
+
+class ConfigUpdate(BaseModel):
+    # None or empty means "leave unchanged"
+    wifi_ssid: str | None = None
+    wifi_pass: str | None = None
+    stt_key: str | None = None
+    llm_key: str | None = None
+    tz_offset_min: int | None = None
+    alarms: list[AlarmIn] | None = None
+
+    @field_validator("wifi_ssid")
+    @classmethod
+    def check_ssid(cls, value: str | None) -> str | None:
+        if value is not None and len(value) > 32:
+            raise ValueError("WiFi name can be at most 32 characters.")
+        return value
+
+    @field_validator("wifi_pass")
+    @classmethod
+    def check_pass(cls, value: str | None) -> str | None:
+        if value and not 8 <= len(value) <= 63:
+            raise ValueError("WiFi password must be 8 to 63 characters.")
+        return value
+
+    @field_validator("stt_key", "llm_key")
+    @classmethod
+    def check_key(cls, value: str | None) -> str | None:
+        if value is not None and len(value) > 200:
+            raise ValueError("API key is too long.")
+        return value
+
+    @field_validator("tz_offset_min")
+    @classmethod
+    def check_tz(cls, value: int | None) -> int | None:
+        if value is not None and not -720 <= value <= 840:
+            raise ValueError("Time zone offset must be between -720 and 840 minutes.")
+        return value
+
+    @field_validator("alarms")
+    @classmethod
+    def check_alarms(cls, value: list[AlarmIn] | None) -> list[AlarmIn] | None:
+        if value is not None and len(value) > MAX_ALARMS:
+            raise ValueError(f"At most {MAX_ALARMS} birthday alarms.")
+        return value
+
+
+class LedBody(BaseModel):
+    on: bool
+
+
 async def janitor() -> None:
     while True:
         await asyncio.sleep(60)
         try:
             removed = sessions.purge()
             limiter.purge()
+            admin_limiter.purge()
             if removed:
                 logger.info("Cleared %d expired conversations.", removed)
         except Exception:  # noqa: BLE001
@@ -636,12 +888,17 @@ async def lifespan(_: FastAPI):
     global llm
 
     store.open()
+    await asyncio.to_thread(load_config)
 
-    if not GROQ_API_KEY:
-        logger.warning("GROQ_API_KEY is missing. /chat will return 503.")
+    llm = build_llm()
+    if llm is None:
+        logger.warning("No Groq key found. /chat will return 503 until one is set.")
     else:
-        llm = AsyncGroq(api_key=GROQ_API_KEY, timeout=30.0, max_retries=1)
         logger.info("MEEK Groq connection configured (model: %s).", GROQ_MODEL)
+    if not ADMIN_KEY:
+        logger.warning("ADMIN_KEY is not set. The control panel is disabled.")
+    if not APP_API_KEY:
+        logger.warning("APP_API_KEY is not set. Device settings are disabled.")
 
     task = asyncio.create_task(janitor())
     try:
@@ -657,10 +914,9 @@ async def lifespan(_: FastAPI):
         store.close()
 
 
-
 app = FastAPI(
     title="MEEK AI",
-    description="Friendly multilingual AI with short and permanent memory, powered by Groq.",
+    description="Friendly multilingual AI with memory, LED control and a settings panel, powered by Groq.",
     version=VERSION,
     lifespan=lifespan,
 )
@@ -718,6 +974,7 @@ async def home():
         "version": VERSION,
         "message": "MEEK is awake and ready to chat.",
         "docs": "/docs",
+        "panel": "/ui",
     }
 
 
@@ -733,6 +990,7 @@ async def health():
         "memory_db": store.ok,
         "memory_storage": store.location,
         "active_sessions": len(sessions.data),
+        "led_board_online": led.online,
         "uptime_seconds": int(time.time() - START_TIME),
     }
 
@@ -755,7 +1013,7 @@ async def chat(body: ChatRequest, request: Request):
     memories = await asyncio.to_thread(store.list_facts, user_id, MAX_MEMORIES_IN_PROMPT)
 
     script = detect_language(message)
-    messages = [{"role": "system", "content": build_system_prompt(memories, script)}]
+    messages = [{"role": "system", "content": build_system_prompt(memories, script, led.on)}]
     messages.extend(history)
     messages.append({"role": "user", "content": message})
 
@@ -763,7 +1021,13 @@ async def chat(body: ChatRequest, request: Request):
     parsed = parse_model_output(raw)
     reply = clean_text(parsed.reply) or "Hmm, my brain buffered for a second. Say that again?"
 
-    
+    # Device actions
+    led_action: str | None = None
+    if parsed.led_cmd:
+        led_action = parsed.led_cmd
+        led.set(parsed.led_cmd == "on")
+        logger.info("LED -> %s (by chat)", parsed.led_cmd)
+
     saved: list[str] = []
     forgotten = 0
 
@@ -798,6 +1062,7 @@ async def chat(body: ChatRequest, request: Request):
         "language_script": script,
         "response": reply,
         "memory": {"saved": saved, "forgotten": forgotten},
+        "actions": {"led": led_action, "birthday": parsed.birthday},
     }
 
 
@@ -833,3 +1098,142 @@ async def wipe_memory(user_id: str = PathParam(..., pattern=ID_PATTERN)):
         "message": "Permanent memory erased.",
         "removed": removed,
     }
+
+
+# ---------------------------------------------------------------------------
+# LED board: long-poll. Returns "1" or "0".
+#   GET /led?current=<0|1|-1>&wait=<seconds>
+# If the LED already differs from `current` (or current is -1) it answers at once,
+# otherwise it holds the request until the LED changes or `wait` seconds pass.
+# ---------------------------------------------------------------------------
+
+@app.get("/led", dependencies=[Depends(verify_api_key)])
+async def led_poll(current: int = -1, wait: int = 0):
+    led.last_seen = time.time()
+    wait = max(0, min(wait, 25))
+    if wait and current in (0, 1) and (current == 1) == led.on:
+        event = led.changed  # no await between this check and grabbing the event
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(event.wait(), timeout=wait)
+        led.last_seen = time.time()
+    return PlainTextResponse("1" if led.on else "0")
+
+
+# ---------------------------------------------------------------------------
+# Voice board: settings sync (needs APP_API_KEY)
+# ---------------------------------------------------------------------------
+
+@app.get("/device/config", dependencies=[Depends(verify_device)])
+async def device_config(ssid: str = "", ip: str = "", rssi: int = 0):
+    board_info.update(last_seen=time.time(), ssid=ssid[:40], ip=ip[:40], rssi=rssi)
+    return {
+        "success": True,
+        "configured": int(cfg.get("version", 0)) > 0,
+        "wifi_ssid": cfg["wifi_ssid"],
+        "wifi_pass": cfg["wifi_pass"],
+        "stt_key": cfg["stt_key"],
+        "tz_offset_min": cfg["tz_offset_min"],
+        "alarms": cfg["alarms"],
+        "test_seq": cfg["test_seq"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Control panel (needs ADMIN_KEY)
+# ---------------------------------------------------------------------------
+
+def ago(t: float) -> int | None:
+    return int(time.time() - t) if t else None
+
+
+def key_hint(value: str) -> str:
+    if not value:
+        return ""
+    return "ends with " + value[-4:] if len(value) >= 8 else "set"
+
+
+@app.get("/ui", include_in_schema=False)
+async def ui():
+    base = Path(__file__).resolve().parent
+    for candidate in (base / "static" / "index.html", base / "index.html"):
+        if candidate.is_file():
+            return FileResponse(candidate, headers={"Cache-Control": "no-store"})
+    raise HTTPException(status_code=404, detail="index.html is missing next to main.py.")
+
+
+@app.get("/admin/state", dependencies=[Depends(verify_admin)])
+async def admin_state():
+    return {
+        "success": True,
+        "server_time": datetime.now(TZ).strftime("%d %b %Y, %I:%M %p"),
+        "wifi_ssid": cfg["wifi_ssid"],
+        "wifi_pass_set": bool(cfg["wifi_pass"]),
+        "stt_key_hint": key_hint(cfg["stt_key"]),
+        "llm_key_hint": key_hint(cfg["llm_key"] or GROQ_API_KEY),
+        "tz_offset_min": cfg["tz_offset_min"],
+        "alarms": cfg["alarms"],
+        "device_sync_enabled": bool(APP_API_KEY),
+        "board": {
+            "online": time.time() - board_info["last_seen"] < 120 if board_info["last_seen"] else False,
+            "seen_ago": ago(board_info["last_seen"]),
+            "ssid": board_info["ssid"],
+            "ip": board_info["ip"],
+            "rssi": board_info["rssi"],
+        },
+        "led": {"on": led.on, "online": led.online, "seen_ago": ago(led.last_seen)},
+    }
+
+
+@app.post("/admin/config", dependencies=[Depends(verify_admin)])
+async def admin_save(body: ConfigUpdate):
+    global llm
+
+    changes: dict = {}
+    if body.wifi_ssid and body.wifi_ssid.strip():
+        changes["wifi_ssid"] = body.wifi_ssid.strip()
+    if body.wifi_pass:
+        changes["wifi_pass"] = body.wifi_pass
+    if body.stt_key and body.stt_key.strip():
+        changes["stt_key"] = body.stt_key.strip()
+    if body.llm_key and body.llm_key.strip():
+        changes["llm_key"] = body.llm_key.strip()
+    if body.tz_offset_min is not None:
+        changes["tz_offset_min"] = body.tz_offset_min
+    if body.alarms is not None:
+        changes["alarms"] = [a.model_dump() for a in body.alarms]
+
+    if not changes:
+        return {"success": True, "message": "Nothing to change.", "saved_to_disk": True}
+
+    cfg.update(changes)
+    cfg["version"] = int(time.time())
+    saved = await asyncio.to_thread(
+        store.save_settings, {k: json.dumps(cfg[k]) for k in (*changes, "version")}
+    )
+
+    if "llm_key" in changes:
+        old, llm = llm, build_llm()
+        if old is not None:
+            task = asyncio.create_task(_close_later(old))
+            _background.add(task)
+            task.add_done_callback(_background.discard)
+
+    return {
+        "success": True,
+        "message": "Saved. The voice board picks it up within about 10 seconds.",
+        "saved_to_disk": saved,
+    }
+
+
+@app.post("/admin/led", dependencies=[Depends(verify_admin)])
+async def admin_led(body: LedBody):
+    led.set(body.on)
+    logger.info("LED -> %s (by panel)", "on" if body.on else "off")
+    return {"success": True, "led": {"on": led.on, "online": led.online}}
+
+
+@app.post("/admin/test-beep", dependencies=[Depends(verify_admin)])
+async def admin_test_beep():
+    cfg["test_seq"] = int(time.time())
+    await asyncio.to_thread(store.save_settings, {"test_seq": json.dumps(cfg["test_seq"])})
+    return {"success": True, "message": "Beep sent. The board plays it within about 10 seconds."}

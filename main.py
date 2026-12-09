@@ -1,9 +1,4 @@
-"""
-MEEK AI entry point.
 
-Local:   python main.py
-Render:  uvicorn main:app --host 0.0.0.0 --port $PORT
-"""
 
 import os
 
