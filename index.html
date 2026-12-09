@@ -69,11 +69,12 @@ li{display:flex;justify-content:space-between;align-items:center;gap:10px;paddin
     </section>
 
     <section>
-      <div><h2>WiFi</h2><p class="mute">For the voice board. It tries the new network and goes back to the old one if it cannot connect.</p></div>
+      <div><h2>WiFi</h2><p class="mute">For the voice board. It tries the new network and goes back to the old one if it cannot connect. Use a 2.4 GHz network.</p></div>
       <div>
         <label for="ssid">WiFi name</label><input id="ssid" autocomplete="off">
         <label for="pass">WiFi password</label><input id="pass" type="password" autocomplete="new-password">
         <div class="actions"><button class="primary" id="saveWifi">Save WiFi</button></div>
+        <p class="mute" id="wifiNote" style="margin-top:10px"></p>
       </div>
     </section>
 
@@ -110,7 +111,7 @@ li{display:flex;justify-content:space-between;align-items:center;gap:10px;paddin
 
 <script>
 const $ = s => document.querySelector(s);
-let key = sessionStorage.getItem('meekKey') || '', alarms = [], filled = false, timer = null;
+let key = sessionStorage.getItem('meekKey') || '', alarms = [], filled = false, timer = null, savedSsid = '';
 
 function toast(msg, bad) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (bad ? ' err' : '');
@@ -140,10 +141,23 @@ function renderAlarms() {
   });
 }
 function render(s, first) {
+  savedSsid = s.wifi_ssid;
   $('#srvTime').textContent = 'Server time ' + s.server_time;
   const b = s.board, l = s.led;
   $('#chipBoard').className = 'chip' + (b.online ? ' on' : '');
   $('#txtBoard').textContent = 'Voice board ' + (b.online ? 'online' + (b.ssid ? ' on ' + b.ssid : '') : ago(b.seen_ago));
+
+  const wn = $('#wifiNote');
+  if (b.wifi_err) {
+    wn.textContent = 'The board could not join "' + s.wifi_ssid + '": ' + b.wifi_err + '. It stayed on the old WiFi.';
+    wn.style.color = 'var(--bad)';
+  } else if (b.online && b.ssid && b.ssid === s.wifi_ssid) {
+    wn.textContent = 'The board is connected to ' + b.ssid + '.';
+    wn.style.color = '';
+  } else {
+    wn.textContent = '';
+  }
+
   const lamp = $('#lamp'); lamp.className = l.on ? 'lit' : ''; lamp.textContent = l.on ? 'On' : 'Off'; lamp.setAttribute('aria-pressed', l.on);
   $('#ledNote').textContent = 'Tap the lamp. The voice board then switches the LED through its hotspot, within about 15 seconds.';
   if (first) {
@@ -176,8 +190,11 @@ $('#lamp').onclick = async () => {
   catch (e) { toast(e.message, true); }
 };
 $('#saveWifi').onclick = async () => {
-  const body = {wifi_ssid: $('#ssid').value, wifi_pass: $('#pass').value};
-  await save(body, 'WiFi saved. The voice board switches within about 10 seconds.'); $('#pass').value = '';
+  const ssid = $('#ssid').value.trim(), pass = $('#pass').value;
+  if (!ssid) return toast('Type the WiFi name.', true);
+  if (ssid !== savedSsid && !pass) return toast('Type the password for the new WiFi.', true);
+  await save({wifi_ssid: ssid, wifi_pass: pass}, 'WiFi saved. The voice board tries it within about 10 seconds.');
+  $('#pass').value = '';
 };
 $('#saveKeys').onclick = async () => {
   await save({stt_key: $('#sttKey').value, llm_key: $('#llmKey').value}, 'Keys saved.');

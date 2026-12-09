@@ -28,7 +28,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 load_dotenv()
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 START_TIME = time.time()
 
 
@@ -94,7 +94,7 @@ DEFAULT_CFG = {
     "version": 0,
 }
 cfg: dict = dict(DEFAULT_CFG)
-board_info: dict = {"last_seen": 0.0, "ssid": "", "ip": "", "rssi": 0}
+board_info: dict = {"last_seen": 0.0, "ssid": "", "ip": "", "rssi": 0, "wifi_err": ""}
 
 SYSTEM_TEMPLATE = """
 You are MEEK, a witty, warm, multilingual AI friend powered by Groq.
@@ -822,7 +822,7 @@ class AlarmIn(BaseModel):
 
 
 class ConfigUpdate(BaseModel):
-    # None or empty means "leave unchanged"
+    # None means "leave unchanged". For the WiFi password, see admin_save.
     wifi_ssid: str | None = None
     wifi_pass: str | None = None
     stt_key: str | None = None
@@ -1124,8 +1124,10 @@ async def led_poll(current: int = -1, wait: int = 0):
 # ---------------------------------------------------------------------------
 
 @app.get("/device/config", dependencies=[Depends(verify_device)])
-async def device_config(ssid: str = "", ip: str = "", rssi: int = 0):
-    board_info.update(last_seen=time.time(), ssid=ssid[:40], ip=ip[:40], rssi=rssi)
+async def device_config(ssid: str = "", ip: str = "", rssi: int = 0, werr: str = ""):
+    board_info.update(
+        last_seen=time.time(), ssid=ssid[:40], ip=ip[:40], rssi=rssi, wifi_err=werr[:80]
+    )
     return {
         "success": True,
         "configured": int(cfg.get("version", 0)) > 0,
@@ -1180,6 +1182,7 @@ async def admin_state():
             "ssid": board_info["ssid"],
             "ip": board_info["ip"],
             "rssi": board_info["rssi"],
+            "wifi_err": board_info["wifi_err"],
         },
         "led": {"on": led.on, "online": led.online, "seen_ago": ago(led.last_seen)},
     }
@@ -1190,10 +1193,17 @@ async def admin_save(body: ConfigUpdate):
     global llm
 
     changes: dict = {}
+
     if body.wifi_ssid and body.wifi_ssid.strip():
-        changes["wifi_ssid"] = body.wifi_ssid.strip()
-    if body.wifi_pass:
-        changes["wifi_pass"] = body.wifi_pass
+        new_ssid = body.wifi_ssid.strip()
+        if new_ssid != cfg["wifi_ssid"]:
+            # A new network never inherits the old password (empty = open network)
+            changes["wifi_pass"] = body.wifi_pass or ""
+            board_info["wifi_err"] = ""
+        elif body.wifi_pass:
+            changes["wifi_pass"] = body.wifi_pass
+        changes["wifi_ssid"] = new_ssid
+
     if body.stt_key and body.stt_key.strip():
         changes["stt_key"] = body.stt_key.strip()
     if body.llm_key and body.llm_key.strip():
